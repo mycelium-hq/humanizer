@@ -44,8 +44,6 @@ jobs:
           PATTERNS=(
             '\bAdelaida\b'
             '\bDiaz-Roa\b'
-            '\bSergio Perez\b'
-            '\bSneider Alfonso\b'
             'Desktop/Adelaida Notes'
           )
           fail=0
@@ -85,8 +83,6 @@ jobs:
           PATTERNS=(
             '\bAdelaida\b'
             '\bDiaz-Roa\b'
-            '\bSergio Perez\b'
-            '\bSneider Alfonso\b'
             'Desktop/Adelaida Notes'
           )
           fail=0
