@@ -64,6 +64,12 @@ jobs:
             [ -z "$line" ] && continue
             case "$line" in \#*) continue ;; esac
             echo "::add-mask::$line"
+            # A pattern grep can not compile would silently match nothing.
+            rc=0; echo | grep -E -e "$line" >/dev/null 2>&1 || rc=$?
+            if [ $rc -gt 1 ]; then
+              echo "::error::a line in PII_PRIVATE_PATTERNS is not a valid extended regex."
+              exit 1
+            fi
             PATTERNS+=("$line")
           done <<< "$PII_PRIVATE_PATTERNS"
           if [ ${#PATTERNS[@]} -eq 0 ]; then
@@ -72,10 +78,10 @@ jobs:
           fi
           echo "Loaded ${#PATTERNS[@]} patterns from the secret."
 
-          # Files that carry the author's attribution, vendored code and
-          # lock files are not scanned. Everything else is, markdown too.
+          # License and author files, vendored code and lock files are not
+          # scanned. Everything else is, README and markdown included.
           EXCLUDES=(':!LICENSE*' ':!COPYING*' ':!NOTICE*' ':!AUTHORS*'
-            ':!MAINTAINERS*' ':!CONTRIBUTORS*' ':!CITATION*' ':!README*'
+            ':!MAINTAINERS*' ':!CONTRIBUTORS*' ':!CITATION*'
             ':!vendor/' ':!node_modules/' ':!*.lock'
             ':!package-lock.json' ':!pnpm-lock.yaml')
           fail=0
@@ -83,10 +89,13 @@ jobs:
           for p in "${PATTERNS[@]}"; do
             n=$((n+1))
             # Print file:line only, never the matched text.
-            m=$(git grep -nE "$p" -- . "${EXCLUDES[@]}" 2>/dev/null | cut -d: -f1,2 || true)
-            if [ -n "$m" ]; then
+            rc=0; m=$(git grep -nE -e "$p" -- . "${EXCLUDES[@]}") || rc=$?
+            if [ $rc -eq 0 ]; then
               echo "::error::private pattern #$n found in tracked files:"
-              echo "$m"
+              echo "$m" | cut -d: -f1,2
+              fail=1
+            elif [ $rc -gt 1 ]; then
+              echo "::error::git grep failed on pattern #$n"
               fail=1
             fi
           done
@@ -102,10 +111,13 @@ jobs:
             n=0
             for p in "${PATTERNS[@]}"; do
               n=$((n+1))
-              m=$(grep -rlaE "$p" "$tmp" --exclude='LICENSE*' --exclude='README*' 2>/dev/null || true)
-              if [ -n "$m" ]; then
+              rc=0; m=$(grep -rlaE --exclude='LICENSE*' -e "$p" "$tmp") || rc=$?
+              if [ $rc -eq 0 ]; then
                 echo "::error::private pattern #$n found inside $archive:"
                 echo "$m" | sed "s|^$tmp/|$archive::|"
+                fail=1
+              elif [ $rc -gt 1 ]; then
+                echo "::error::grep failed on pattern #$n inside $archive"
                 fail=1
               fi
             done
