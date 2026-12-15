@@ -1,47 +1,27 @@
 name: personal-pii-scrub
-# Auto-managed by ~/.local/bin/gh-harden-repos.sh (Layer 8). Do not hand-edit.
+# Blocks pushes and PRs that leak private names, vault paths or addresses
+# into this public repo.
 #
-# Blocks PRs / pushes that leak vault paths or personal-name tokens into
-# public-repo source. Word-boundary regex per ~/.claude/CLAUDE.md global
-# personal-data scrub rule. Public repos only (private repos skip this).
+# The pattern list is NOT in this file: a public file that lists the names
+# it protects publishes them. It lives in the repo Actions secret
+# PII_PRIVATE_PATTERNS, one POSIX extended regex per line, read at run time
+# and masked in the logs. Update it with:
+#   gh secret set PII_PRIVATE_PATTERNS --repo <owner>/<repo>
 #
-# Reimplemented from BuilderIO/agent-native scripts/guard-* CI guard
-# pattern (cherry-pick A, codified 2026-05-19). The session-level
-# PreToolUse hooks in ~/.claude/hooks/ catch this at write-time during
-# Claude Code sessions; this workflow catches it for ANY commit path
-# (gh CLI, direct git, contractor co-author, future agent).
-#
-# Patterns kept in lockstep with CLAUDE.md "Personal-data scrub" section.
-# Adding/removing patterns: edit ~/.claude/CLAUDE.md AND this template
-# (in ⚙️ Meta/scripts/gh-harden-repos.sh) in the same commit, then let
-# the daily run propagate.
+# When the secret is missing (a fork, or a repo nobody armed) the scrub job
+# is SKIPPED, never passed: the check can not see the names it exists to
+# catch, so it reports that it did not run.
 
 on:
   pull_request:
   push:
     branches: [main]
-  # MYC-3418: this gate is a REQUIRED status check on repos with a merge queue,
-  # so it must also run on the predicted-merge state the queue builds. A
-  # required context that never posts on `merge_group` makes the queue wait
-  # forever. This lives in the GENERATOR, not in any repo: the file is
-  # auto-managed, so a hand-added trigger is reverted on the next daily pass
-  # (MYC-3412). Harmless where no queue exists: `merge_group` never fires.
-  #
-  # NOTE for future edits to this template: no apostrophes. The heredoc is
-  # quoted but sits inside $(...), and bash scans a command substitution for
-  # quote pairs BEFORE heredoc processing, so one bare apostrophe here is an
-  # unterminated quote that breaks the whole script. Caught by the self-test.
   merge_group:
   schedule:
     - cron: '0 12 * * 1'   # Mondays 12:00 UTC
   workflow_dispatch:
 
 concurrency:
-  # A superseded push to the same PR cancels the in-flight run instead of
-  # billing it to completion. Scoped to pull_request ONLY: push / schedule runs
-  # are never cancelled (and if a merge queue is ever wired here, cancelling a
-  # queued group would deadlock it). Added by MYC-3180; moved into the
-  # generator by MYC-3412 so regeneration stops silently reverting it.
   group: personal-pii-scrub-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -49,171 +29,91 @@ permissions:
   contents: read
 
 jobs:
+  armed:
+    runs-on: ubuntu-latest
+    outputs:
+      armed: ${{ steps.check.outputs.armed }}
+    steps:
+      - id: check
+        env:
+          PII_PRIVATE_PATTERNS: ${{ secrets.PII_PRIVATE_PATTERNS }}
+        run: |
+          if [ -n "${PII_PRIVATE_PATTERNS:-}" ]; then
+            echo "armed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "armed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::PII_PRIVATE_PATTERNS is not set here, so the scrub is skipped (not passed)."
+          fi
+
   scrub:
+    needs: armed
+    if: needs.armed.outputs.armed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
           fetch-depth: 0
-      - name: Personal-name + vault-path scrub (source files)
+      - name: Scrub tracked files and bundled archives
+        env:
+          PII_PRIVATE_PATTERNS: ${{ secrets.PII_PRIVATE_PATTERNS }}
         run: |
           set -e
-          # Word-boundary patterns (auto-injected from a single source; this
-          # array and the archive-step array below are filled from the same
-          # list, so they cannot drift). NOT case-insensitive: 'wOnder'
-          # contains 'Onde' but \bOnde\b skips it (CLAUDE.md false-positive trap).
-          PATTERNS=(
-            '\b[Aa]delaida\b'
-            '\b[Dd]iaz-[Rr]oa\b'
-            '\bSergio\b'
-            '\bSneider\b'
-            '\bAlfonso\b'
-            '\bPanorama\b'
-            '\bDiana\b'
-            '\bPaola\b'
-            '\bBeverly\b'
-            '\bNatalia\b'
-            '\bSilvia\b'
-            '\bAccenture\b'
-            '\bCentre415\b'
-            '\bvinitos\b'
-            '/Users/adelaidadiaz-roa/'
-            'AdelaidaNotes'
-            'adelaida@'
-            'tech@onde'
-            'High-Rise'
-            'After the Shock'
-          )
+          PATTERNS=()
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            [ -z "$line" ] && continue
+            case "$line" in \#*) continue ;; esac
+            echo "::add-mask::$line"
+            PATTERNS+=("$line")
+          done <<< "$PII_PRIVATE_PATTERNS"
+          if [ ${#PATTERNS[@]} -eq 0 ]; then
+            echo "::error::PII_PRIVATE_PATTERNS is set but holds no patterns. Refusing to pass an empty scrub."
+            exit 1
+          fi
+          echo "Loaded ${#PATTERNS[@]} patterns from the secret."
+
+          # Files that carry the author's attribution, vendored code and
+          # lock files are not scanned. Everything else is, markdown too.
+          EXCLUDES=(':!LICENSE*' ':!COPYING*' ':!NOTICE*' ':!AUTHORS*'
+            ':!MAINTAINERS*' ':!CONTRIBUTORS*' ':!CITATION*' ':!README*'
+            ':!vendor/' ':!node_modules/' ':!*.lock'
+            ':!package-lock.json' ':!pnpm-lock.yaml')
           fail=0
-          # Scan source files. Exclude markdown docs (README, CHANGELOG,
-          # docs/), vendored deps, lock files, and the workflows themselves
-          # (this file MENTIONS the patterns by definition).
+          n=0
           for p in "${PATTERNS[@]}"; do
-            matches=$(git grep -nE "$p"               -- ':!README*' ':!CHANGELOG*' ':!docs/' ':!*.md'               ':!LICENSE*' ':!COPYING*' ':!NOTICE*'               ':!AUTHORS*' ':!MAINTAINERS*'               ':!*pyproject.toml' ':!*setup.py' ':!*setup.cfg'               ':!*package.json' ':!*Cargo.toml' ':!*manifest.json' ':!*server.json'               ':!.claude-plugin/'               ':!.env.example' ':!*.env.example'               ':!tests/integration/test_smoke.py'               ':!vendor/' ':!node_modules/' ':!*.lock'               ':!package-lock.json' ':!pnpm-lock.yaml'               ':!.github/workflows/personal-pii-scrub.yml' 2>/dev/null || true)
-            if [ -n "$matches" ]; then
-              echo "::error::personal-data pattern leaked into source: $p"
-              echo "$matches"
+            n=$((n+1))
+            # Print file:line only, never the matched text.
+            m=$(git grep -nE "$p" -- . "${EXCLUDES[@]}" 2>/dev/null | cut -d: -f1,2 || true)
+            if [ -n "$m" ]; then
+              echo "::error::private pattern #$n found in tracked files:"
+              echo "$m"
               fail=1
             fi
           done
-          if [ $fail -eq 1 ]; then
-            echo "::error::Personal-data scrub failed (source files). See CLAUDE.md 'Personal-data scrub' section + repo-evaluation.md cherry-pick A."
-            exit 1
-          fi
-          echo "Source-file scrub clean."
-      - name: Personal-name + vault-path scrub (bundled .mcpb / .zip archives)
-        # .mcpb is just .zip with a different extension; both unzip the
-        # same way. Closes bug class PERSONAL-DATA-IN-BUNDLED-ARCHIVE-
-        # UNCAUGHT (concretely: substack-mcp v0.1.0 .mcpb leaked
-        # .claude/settings.local.json with vault paths; v0.2.0 was rebuilt
-        # clean, but until this step landed the workflow couldn't catch
-        # the next regression).
-        run: |
-          set -e
-          ARCHIVES=$(git ls-files '*.mcpb' '*.zip' 2>/dev/null || true)
-          if [ -z "$ARCHIVES" ]; then
-            echo "No tracked .mcpb / .zip archives. Skipping archive scan."
-            exit 0
-          fi
-          # Same single-source pattern list as the source-files step above
-          # (both arrays are injected from one placeholder, so they cannot
-          # drift).
-          PATTERNS=(
-            '\b[Aa]delaida\b'
-            '\b[Dd]iaz-[Rr]oa\b'
-            '\bSergio\b'
-            '\bSneider\b'
-            '\bAlfonso\b'
-            '\bPanorama\b'
-            '\bDiana\b'
-            '\bPaola\b'
-            '\bBeverly\b'
-            '\bNatalia\b'
-            '\bSilvia\b'
-            '\bAccenture\b'
-            '\bCentre415\b'
-            '\bvinitos\b'
-            '/Users/adelaidadiaz-roa/'
-            'AdelaidaNotes'
-            'adelaida@'
-            'tech@onde'
-            'High-Rise'
-            'After the Shock'
-          )
-          fail=0
+
+          # .mcpb and .zip bundles are unzipped and scanned the same way.
           while IFS= read -r archive; do
             [ -z "$archive" ] && continue
-            echo "Scanning archive: $archive"
             tmp=$(mktemp -d)
             if ! unzip -q -o "$archive" -d "$tmp" 2>/dev/null; then
-              echo "::error::failed to unzip $archive — treating as scrub failure"
-              fail=1
-              rm -rf "$tmp"
-              continue
+              echo "::error::could not unzip $archive"
+              fail=1; rm -rf "$tmp"; continue
             fi
-            # Same exclusions as the source-file step (LICENSE/COPYING/
-            # NOTICE legitimately attribute the author; README/CHANGELOG/
-            # *.md are docs; vendored deps + lock files don't count).
-            # -a forces grep to treat binary-detected files as text so
-            # extracted scripts with non-UTF8 bytes still get scanned.
+            n=0
             for p in "${PATTERNS[@]}"; do
-              matches=$(grep -rnaE                 --exclude='README*' --exclude='CHANGELOG*' --exclude='*.md'                 --exclude='LICENSE*' --exclude='COPYING*' --exclude='NOTICE*'                 --exclude='AUTHORS*' --exclude='MAINTAINERS*'                 --exclude='pyproject.toml' --exclude='setup.py'                 --exclude='setup.cfg' --exclude='package.json'                 --exclude='Cargo.toml' --exclude='manifest.json'                 --exclude='.env.example'                 --exclude='test_smoke.py'                 --exclude='*.lock' --exclude='package-lock.json'                 --exclude='pnpm-lock.yaml'                 --exclude-dir='vendor' --exclude-dir='node_modules'                 --exclude-dir='docs' --exclude-dir='.claude-plugin'                 "$p" "$tmp" 2>/dev/null || true)
-              if [ -n "$matches" ]; then
-                echo "::error::personal-data pattern leaked into $archive: $p"
-                echo "$matches" | sed "s|^$tmp/|$archive::|"
+              n=$((n+1))
+              m=$(grep -rlaE "$p" "$tmp" --exclude='LICENSE*' --exclude='README*' 2>/dev/null || true)
+              if [ -n "$m" ]; then
+                echo "::error::private pattern #$n found inside $archive:"
+                echo "$m" | sed "s|^$tmp/|$archive::|"
                 fail=1
               fi
             done
             rm -rf "$tmp"
-          done <<< "$ARCHIVES"
+          done <<< "$(git ls-files '*.mcpb' '*.zip')"
+
           if [ $fail -eq 1 ]; then
-            echo "::error::Archive scrub failed. .mcpb / .zip bundle contained personal-data patterns. See CLAUDE.md 'Personal-data scrub' section."
+            echo "::error::Private-data scrub failed. Remove the private name, path or address from the files listed above."
             exit 1
           fi
-          echo "Archive scrub clean."
-      - name: Personal-name + vault-path scrub (markdown prose)
-        # PII-GATE-MARKDOWN-BLIND-SPOT fix (2026-06-06). The source-file step
-        # above excludes *.md + docs/, so private third-party names + vault
-        # paths leaked into published markdown were NEVER scanned. This step
-        # scans *.md for a NARROWER token set (private third-party names +
-        # vault paths only). It deliberately does NOT scan for the author's
-        # own name (legitimate attribution in README/LICENSE/CHANGELOG) or
-        # published feature/brand tokens (Onde/Colombia/High-Rise). Conventional
-        # attribution files (README/LICENSE/CONTRIBUTING/AUTHORS/...) are
-        # excluded; CHANGELOG + docs/ ARE scanned — that's where leaks hid.
-        # MD_PATTERNS is injected from the SAME pii_markdown_scan_patterns the
-        # dry-run uses (single source; the regression test asserts lockstep).
-        run: |
-          set -e
-          MD_PATTERNS=(
-            '\bSergio\b'
-            '\bSneider\b'
-            '\bAlfonso\b'
-            '\bPanorama\b'
-            '\bDiana\b'
-            '\bPaola\b'
-            '\bBeverly\b'
-            '\bNatalia\b'
-            '\bSilvia\b'
-            '\bAccenture\b'
-            '\bCentre415\b'
-            '\bvinitos\b'
-            '/Users/adelaidadiaz-roa/'
-            'AdelaidaNotes'
-            'adelaida@'
-            'tech@onde'
-          )
-          fail=0
-          for p in "${MD_PATTERNS[@]}"; do
-            matches=$(git grep -nE "$p"               -- '*.md'               ':!README*' ':!LICENSE*' ':!COPYING*' ':!NOTICE*'               ':!AUTHORS*' ':!MAINTAINERS*' ':!CONTRIBUTING*'               ':!CONTRIBUTORS*' ':!CITATION*'               ':!vendor/' ':!node_modules/'               ':!.github/workflows/personal-pii-scrub.yml' 2>/dev/null || true)
-            if [ -n "$matches" ]; then
-              echo "::error::private-data pattern leaked into markdown prose: $p"
-              echo "$matches"
-              fail=1
-            fi
-          done
-          if [ $fail -eq 1 ]; then
-            echo "::error::Markdown-prose scrub failed. A private third-party name or vault path leaked into published .md. Author attribution (README/LICENSE/CHANGELOG) + published-feature tokens are exempt — this is a real third-party leak. See CLAUDE.md 'Personal-data scrub' + auto-managed-gate-self-dos.md."
-            exit 1
-          fi
-          echo "Markdown-prose scrub clean."
+          echo "Scrub clean."
