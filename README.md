@@ -7,7 +7,7 @@ A skill for Claude Code and OpenCode that removes signs of AI-generated writing 
 Open Claude Code, paste:
 
 ```
-/plugin marketplace add adelaidasofia/humanizer
+/plugin marketplace add mycelium-hq/humanizer
 /plugin install humanizer@humanizer
 ```
 
@@ -20,7 +20,7 @@ Clone directly into Claude Code's skills directory:
 
 ```bash
 mkdir -p ~/.claude/skills
-git clone https://github.com/adelaidasofia/humanizer.git ~/.claude/skills/humanizer
+git clone https://github.com/mycelium-hq/humanizer.git ~/.claude/skills/humanizer
 ```
 
 Or copy the skill file manually if you already have this repo cloned:
@@ -36,7 +36,7 @@ Clone directly into OpenCode's skills directory:
 
 ```bash
 mkdir -p ~/.config/opencode/skills
-git clone https://github.com/adelaidasofia/humanizer.git ~/.config/opencode/skills/humanizer
+git clone https://github.com/mycelium-hq/humanizer.git ~/.config/opencode/skills/humanizer
 ```
 
 Or copy the skill file manually if you already have this repo cloned:
@@ -244,6 +244,6 @@ MIT
 
 Mycelium AI builds verification harnesses around AI agents so memory compounds instead of corrupts. Humanizer is the writing-side primitive: it keeps an author's voice intact when AI is in the loop.
 
-The full agent harness is open-source at [ai-brain-starter](https://github.com/adelaidasofia/ai-brain-starter): markdown vault as ground truth, deterministic pre-write hooks, bi-temporal rule lineage, advisory-panel journaling, knowledge graph extraction, drift detection, and a session-end cascade that files decisions and captures automatically.
+The full agent harness is open-source at [ai-brain-starter](https://github.com/mycelium-hq/ai-brain-starter): markdown vault as ground truth, deterministic pre-write hooks, bi-temporal rule lineage, advisory-panel journaling, knowledge graph extraction, drift detection, and a session-end cascade that files decisions and captures automatically.
 
 For the runtime layer (multi-tenant, audit-logged, prompt-workflow library, citation verification): [myceliumai.co](https://myceliumai.co).
